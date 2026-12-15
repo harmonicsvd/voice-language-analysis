@@ -1,0 +1,198 @@
+"""POST /analyze — take caller audio, return estimated attributes.
+
+The skeleton wires the request/response and timing; the real work is in audio.py
+(decode + quality) and inference.py (your model). It returns the full contract so
+the shape is stable even though only the attribute you implement will be populated.
+
+Privacy: the uploaded bytes live only for the duration of the request — do not
+persist them. (Document how you guarantee this in your README.)
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import time
+import uuid
+from pathlib import Path
+import numpy as np
+ 
+from fastapi import FastAPI, File, Form, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from app.inference import build_predictor, SAMPLE_RATE
+
+
+
+from app.audio import (
+    AudioDecodeError,
+    assess_quality,
+    load_audio,
+    normalize_level,
+    trim_silence,
+)
+from app.inference import build_predictor
+from app.models import AnalyzeResponse, Attribute
+
+# Logging: enable via LOG_REQUESTS=true environment variable
+LOG_REQUESTS = os.getenv("LOG_REQUESTS", "").lower() in ("1", "true", "yes")
+if LOG_REQUESTS:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s - %(levelname)s - %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+    logger = logging.getLogger(__name__)
+else:
+    logger = logging.getLogger(__name__)
+    logger.addHandler(logging.NullHandler())
+ 
+ 
+app = FastAPI(title="Caller Attribute Inference")
+predictor = build_predictor()
+
+STATIC_DIR = Path(__file__).parent / "static"
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+@app.get("/", include_in_schema=False)
+async def index() -> FileResponse:
+    return FileResponse(STATIC_DIR / "index.html")
+ 
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+ 
+ 
+@app.get("/healthz")
+async def healthz() -> dict:
+    return {"ok": True}
+ 
+ 
+@app.post("/analyze", response_model=AnalyzeResponse)
+async def analyze(
+    audio: UploadFile = File(...),
+    mock_language: str | None = Form(default=None),
+) -> AnalyzeResponse:
+    t0 = time.perf_counter()
+    raw = await audio.read(MAX_UPLOAD_BYTES + 1)
+ 
+    attrs = {
+        "gender": Attribute(),
+        "age_bracket": Attribute(),
+        "language": Attribute(),
+    }
+    quality = "insufficient"
+ 
+    if raw and len(raw) <= MAX_UPLOAD_BYTES:
+        try:
+            wave, sr = load_audio(raw)
+            wave = trim_silence(wave, sr)
+            quality = assess_quality(wave, sr)
+            if quality != "insufficient":
+                attrs = await asyncio.to_thread(
+                    predictor.predict,
+                    normalize_level(wave, sr),
+                    sr,
+                    scenario=mock_language,
+                )
+        except AudioDecodeError:
+            quality = "insufficient"
+ 
+    response = AnalyzeResponse(
+        contact_id=str(uuid.uuid4()),
+        gender=attrs["gender"],
+        age_bracket=attrs["age_bracket"],
+        language=attrs["language"],
+        processing_ms=int((time.perf_counter() - t0) * 1000),
+        audio_quality=quality,
+    )
+
+    if LOG_REQUESTS:
+        logger.info(
+            "contact_id=%s language=%s confidence=%.3f quality=%s processing_ms=%d",
+            response.contact_id,
+            response.language.prediction,
+            response.language.confidence,
+            response.audio_quality,
+            response.processing_ms,
+        )
+
+    return response
+
+@app.websocket("/stream")
+async def stream_audio(websocket: WebSocket):
+    await websocket.accept()
+    logger.info("WebSocket connection established")
+
+    # Buffer for sliding window (4 seconds max)
+    buffer = np.zeros(5 * SAMPLE_RATE, dtype=np.float32)
+    write_idx = 0
+    inference_seconds = 3.0
+    inference_samples = int(inference_seconds * SAMPLE_RATE)
+
+    try:
+        while True:
+            chunk = await websocket.receive_bytes()
+            # Convert bytes to float32 array
+            samples = np.frombuffer(chunk, dtype=np.float32)
+            
+            # Add to circular buffer
+            chunk_len = len(samples)
+            if write_idx + chunk_len <= len(buffer):
+                buffer[write_idx:write_idx + chunk_len] = samples
+                write_idx += chunk_len
+            else:
+                # Wrap around
+                remaining = len(buffer) - write_idx
+                buffer[write_idx:] = samples[:remaining]
+                buffer[:chunk_len - remaining] = samples[remaining:]
+                write_idx = chunk_len - remaining
+
+            # Calculate total samples in buffer
+            total_samples = min(write_idx, len(buffer))
+            if write_idx >= len(buffer):
+                total_samples = len(buffer)
+
+            # Run inference when we have enough audio
+            if total_samples >= inference_samples:
+                try:
+                    # Get last inference_samples from buffer
+                    if write_idx >= inference_samples:
+                        wave = buffer[write_idx - inference_samples:write_idx]
+                    else:
+                        # Wrap-around case
+                        wave = np.concatenate([
+                            buffer[len(buffer) - (inference_samples - write_idx):],
+                            buffer[:write_idx]
+                        ])
+                    
+                    wave = trim_silence(wave, SAMPLE_RATE)
+                    quality = assess_quality(wave, SAMPLE_RATE)
+
+                    if quality != "insufficient":
+                        attrs = await asyncio.to_thread(
+                            predictor.predict,
+                            normalize_level(wave, SAMPLE_RATE),
+                            SAMPLE_RATE,
+                        )
+                        lang = attrs["language"]
+                        await websocket.send_json({
+                            "language": {
+                                "prediction": lang.prediction,
+                                "confidence": lang.confidence,
+                            },
+                            "audio_quality": quality,
+                        })
+                        if LOG_REQUESTS:
+                            logger.info(
+                                "WebSocket: language=%s confidence=%.3f quality=%s",
+                                lang.prediction,
+                                lang.confidence,
+                                quality,
+                            )
+                except Exception as e:
+                    logger.error(f"Inference error: {e}")
+
+    except WebSocketDisconnect:
+        logger.info("WebSocket disconnected")
+    except Exception as e:
+        logger.error(f"WebSocket error: {e}")

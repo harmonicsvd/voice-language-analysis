@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dialflo — Voice Language Analysis</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="layout">
+
+  <!-- ============ LEFT: overview ============ -->
+  <section class="left">
+    <div class="eyebrow">Voice Language Analysis</div>
+    <h1>What language is the caller speaking?</h1>
+
+    <div class="left-row">
+      <div class="steps">
+        <div class="step"><div class="n">01</div><div><b>Upload audio</b><span>Drop a file or record from your mic</span></div></div>
+        <div class="step"><div class="n">02</div><div><b>AI analysis</b><span>VoxLingua107 processes the speech</span></div></div>
+        <div class="step"><div class="n">03</div><div><b>Language detection</b><span>Prediction + confidence + quality</span></div></div>
+      </div>
+
+      <div class="langs-hero">
+        <div class="num">107</div>
+        <div class="lbl">languages supported by the model</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ RIGHT: audio workspace ============ -->
+  <section class="right">
+    <div class="ws-head">
+      <h2>Analyze caller audio</h2>
+      <p>WAV, MP3, M4A or WebM — a few seconds of speech is enough.</p>
+    </div>
+
+    <div class="input-row">
+      <div class="dropzone" id="dropzone">
+        <div class="ico">🎙️</div>
+        <div class="t">Drag &amp; drop audio</div>
+        <div class="s">or click to browse</div>
+        <input type="file" id="fileInput" accept="audio/*,.wav,.mp3,.m4a,.webm">
+      </div>
+
+      <div class="rec-section" id="recPanel">
+        <button class="rec-btn" id="recBtn" title="Record">●</button>
+        <div class="rec-label">Record audio</div>
+        <div class="rec-hint" id="recHint">Tap to start</div>
+        <div class="rec-time" id="recTime">0:00</div>
+      </div>
+    </div>
+
+    <audio id="player" controls></audio>
+
+    <div class="clip-card" id="clipCard">
+      <span class="clip-name" id="clipName">—</span>
+      <span class="clip-meta" id="clipMeta"></span>
+      <button class="clip-remove" id="clipRemove" title="Remove">✕</button>
+    </div>
+
+    <button class="analyze-btn" id="analyzeBtn" disabled>Analyze audio</button>
+    <div class="formats">WAV · MP3 · M4A · WEBM — max 10 MB</div>
+    <div class="error" id="errorBox"></div>
+
+    <!-- results live inside the workspace -->
+    <div class="result-panel" id="resultPanel">
+      <div class="result-empty" id="resultEmpty">
+        <div class="e-ico">🔍</div>
+        <div class="e-t">No analysis yet</div>
+        <div class="e-s">RESULTS WILL APPEAR HERE</div>
+      </div>
+      <div class="result-body res-unknown" id="resultBody">
+        <div class="res-label">Detected language</div>
+        <div class="res-name" id="rName">—</div>
+        <div class="res-code" id="rCode">—</div>
+
+        <div class="conf-block">
+          <div class="conf-head"><span class="k">Model confidence</span><span class="v" id="rConf">—</span></div>
+          <div class="conf-track"><div class="conf-fill" id="rBar"></div></div>
+        </div>
+
+        <div class="alts" id="altsBox" style="display:none">
+          <div class="k">Alternatives</div>
+          <div id="alts"></div>
+        </div>
+
+        <div class="meta-grid">
+          <div class="meta"><div class="k">Audio quality</div><div class="v" id="rQuality">—</div></div>
+          <div class="meta"><div class="k">Duration</div><div class="v" id="rDur">—</div></div>
+          <div class="meta"><div class="k">Processing</div><div class="v" id="rMs">—</div></div>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
