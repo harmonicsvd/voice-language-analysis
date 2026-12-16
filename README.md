@@ -64,6 +64,36 @@ no API keys required. Apache-2.0 license.
 **Language set:** the 107 VoxLingua107 labels, including legacy ISO codes
 the model emits (`iw` for Hebrew, `nn` for Nynorsk, `jw`, `in`, `ji`).
 
+### Why the audio pipeline looks like this
+
+The model only accepts clean 16 kHz mono PCM — everything before inference
+exists to get real-world call audio into that shape honestly. Three
+decisions worth explaining:
+
+**Decode with ffmpeg, not a Python audio lib.** Browsers and phones emit
+WebM/Opus, M4A/AAC, MP3, OGG — no single Python package reads them all.
+ffmpeg is the one system binary that decodes ~100 codecs/containers to raw
+PCM in one subprocess call (~10–30 ms). It's the only non-pip dependency,
+which is why it's called out in setup.
+
+**Silence trimming is deliberately conservative.** An energy-based VAD
+(25 ms frames, RMS threshold) removes leading/trailing silence and internal
+gaps *only* when they're longer than 2 s. Short clips under ~1.5 s of speech
+keep their pauses untouched — the model trained on natural speech with
+pauses, and aggressively joining fragments creates audio it handles worse.
+The goal isn't the shortest clip, it's the most natural one.
+
+**The quality gate decides honesty, not the model.** Before inference we
+score duration, RMS energy, clipping ratio, and voiced-frame ratio into
+`good` / `degraded` / `insufficient`. Below-threshold audio returns
+`unknown` rather than a guess. Then `normalize_level` RMS-normalizes every
+surviving clip toward ~−26 dBFS (telephone speech level) with capped gain —
+the model always sees consistent loudness whether the caller held the phone
+to their face or across the room. dBFS is decibels relative to digital
+full-scale: 0 dBFS = loudest possible sample, and our −26 dBFS target sits
+in the healthy speech band. These thresholds are tunable constants in
+`app/audio.py`, chosen conservatively and documented there.
+
 ## Tech stack
 
 | Layer | Technology |
