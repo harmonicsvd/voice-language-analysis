@@ -146,15 +146,15 @@ async def stream_audio(websocket: WebSocket):
             if "text" in message and message["type"] == "text":
                 try:
                     data = json.loads(message["text"])
-                    if data.get("type") == "rendered":
-                        if LOG_REQUESTS:
-                            logger.info(
-                                "*** UI DISPLAYED *** language=%s confidence=%.3f",
-                                data["language"],
-                                data["confidence"],
-                            )
                 except json.JSONDecodeError:
-                    pass
+                    continue
+                if isinstance(data, dict) and data.get("type") == "rendered":
+                    if LOG_REQUESTS:
+                        logger.info(
+                            "*** UI DISPLAYED *** language=%s confidence=%.3f",
+                            data.get("language"),
+                            data.get("confidence"),
+                        )
                 continue
 
             # Handle audio chunks

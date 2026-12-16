@@ -166,6 +166,11 @@ $('recBtn').addEventListener('click', async () => {
     };
     ws.onclose = (e) => {
       console.log('WebSocket closed, code:', e.code, 'reason:', e.reason);
+      // Unexpected drop mid-recording: surface it instead of freezing on "Analyzing…"
+      if (recStream) {
+        showError('Live connection lost — please try again.');
+        stopRec();
+      }
     };
 
     // Web Audio API with AudioWorklet for PCM streaming
