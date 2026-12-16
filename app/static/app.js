@@ -25,6 +25,17 @@ let mediaRecorder = null, recChunks = [], recStream = null;
 let recTimer = null, recStart = 0;
 let objectUrl = null, clipDuration = null;
 
+// Smoothing for real-time predictions (time-based sliding window)
+let predHistory = [];                 // {lang, conf, t}
+const WINDOW_MS = 5000;               // consider predictions from last 5s
+const MIN_SAMPLES = 10;               // need at least this many predictions in window
+const MIN_COUNT = 10;                 // best language must appear at least this often
+const MIN_CONFIDENCE = 0.70;          // avg confidence of best language
+const SWITCH_HOLD_MS = 500;          // challenger must lead this long before display switches
+let candidateLang = null;
+let candidateSince = 0;
+let lastRenderedLang = null;
+
 const $ = id => document.getElementById(id);
 const dropzone = $('dropzone'), fileInput = $('fileInput');
 const analyzeBtn = $('analyzeBtn'), errorBox = $('errorBox');
@@ -44,6 +55,11 @@ function setFile(file) {
   objectUrl = URL.createObjectURL(file);
   player.onloadedmetadata = () => { clipDuration = player.duration; };
   player.src = objectUrl; player.classList.add('show');
+  // Reset analyzing state
+  $('resultAnalyzing').style.display = 'none';
+  $('resultEmpty').style.display = 'flex';
+  $('resultBody').style.display = 'none';
+  lastRenderedLang = null;
 }
 
 dropzone.addEventListener('click', () => fileInput.click());
@@ -61,12 +77,17 @@ $('clipRemove').addEventListener('click', () => {
   fileInput.value = '';
   if (objectUrl) URL.revokeObjectURL(objectUrl);
   objectUrl = null;
+  // Reset analyzing state
+  $('resultAnalyzing').style.display = 'none';
+  $('resultEmpty').style.display = 'flex';
+  $('resultBody').style.display = 'none';
+  lastRenderedLang = null;
 });
 
 /* ---------- recording ---------- */
 let ws = null;
 let audioContext = null;
-let scriptProcessor = null;
+let workletNode = null;
 let sourceNode = null;
 
 $('recBtn').addEventListener('click', async () => {
@@ -80,13 +101,65 @@ $('recBtn').addEventListener('click', async () => {
       console.log('WebSocket connected');
     };
     ws.onmessage = (e) => {
-      console.log('WebSocket message received:', e.data);
       const pred = JSON.parse(e.data);
+      const lang = pred.language?.prediction || 'unknown';
+      const conf = pred.language?.confidence || 0;
+
+      const now = performance.now();
+
+      // Sliding time window of recent predictions
+      predHistory.push({ lang, conf, t: now });
+      predHistory = predHistory.filter(p => now - p.t <= WINDOW_MS);
+
+      // Exclude 'unknown' (silence/no-speech) from the vote — it is not a
+      // competing language, just a gap in the signal.
+      const active = predHistory.filter(p => p.lang !== 'unknown');
+
+      // Most frequent language among real predictions
+      const counts = {};
+      active.forEach(p => { counts[p.lang] = (counts[p.lang] || 0) + 1; });
+      let bestLang = 'unknown', maxCount = 0;
+      for (const [l, c] of Object.entries(counts)) {
+        if (c > maxCount) { maxCount = c; bestLang = l; }
+      }
+
+      // Eligibility: enough data, enough occurrences, confidence, not unknown
+      const bestPreds = active.filter(p => p.lang === bestLang);
+      const avgConf = bestPreds.length
+        ? bestPreds.reduce((s, p) => s + p.conf, 0) / bestPreds.length : 0;
+      const eligible = bestLang !== 'unknown'
+        && active.length >= MIN_SAMPLES
+        && maxCount >= MIN_COUNT
+        && avgConf >= MIN_CONFIDENCE;
+
+      // Ineligible frames (silence, low confidence, thin window) pause the
+      // hold timer instead of resetting it — gaps shouldn't restart the count.
+      if (!eligible) return;
+
+      // Already displaying this language
+      if (bestLang === lastRenderedLang) { candidateLang = null; return; }
+
+      // Hysteresis: challenger must stay on top continuously before switching
+      if (bestLang !== candidateLang) { candidateLang = bestLang; candidateSince = now; }
+      if (now - candidateSince < SWITCH_HOLD_MS) return;
+
+      // Total time from first eligible prediction of this language to display
+      const latencyMs = Math.round(now - candidateSince);
+      candidateLang = null;
+      lastRenderedLang = bestLang;
+      $('resultAnalyzing').style.display = 'none';
+      $('resultBody').style.display = '';  // Clear inline style to allow CSS class to work
       renderResult({
-        language: pred.language,
+        language: { prediction: bestLang, confidence: avgConf },
         audio_quality: pred.audio_quality,
-        processing_ms: 0,
+        processing_ms: latencyMs,
       });
+      // Log to console only when language is displayed on UI
+      console.log('UI displayed:', bestLang, avgConf.toFixed(3));
+      // Notify backend that this language was rendered
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'rendered', language: bestLang, confidence: avgConf }));
+      }
     };
     ws.onerror = (e) => {
       console.error('WebSocket error:', e);
@@ -95,28 +168,33 @@ $('recBtn').addEventListener('click', async () => {
       console.log('WebSocket closed, code:', e.code, 'reason:', e.reason);
     };
 
-    // Web Audio API for PCM streaming
+    // Web Audio API with AudioWorklet for PCM streaming
     audioContext = new AudioContext({ sampleRate: 16000 });
-    sourceNode = audioContext.createMediaStreamSource(recStream);
-    scriptProcessor = audioContext.createScriptProcessor(4096, 1, 1);
+    await audioContext.audioWorklet.addModule('/static/audio-processor.js');
     
-    scriptProcessor.onaudioprocess = (e) => {
-      const pcmData = e.inputBuffer.getChannelData(0); // float32 array
-      // Convert to bytes and send via WebSocket
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        const buffer = new Float32Array(pcmData);
-        ws.send(buffer.buffer);
+    sourceNode = audioContext.createMediaStreamSource(recStream);
+    workletNode = new AudioWorkletNode(audioContext, 'audio-processor');
+    
+    // Receive audio data from worklet and send to WebSocket
+    workletNode.port.onmessage = (e) => {
+      if (e.data.type === 'audioData' && ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(e.data.buffer);
       }
     };
 
-    sourceNode.connect(scriptProcessor);
-    scriptProcessor.connect(audioContext.destination);
+    // Connect source to worklet for processing (NOT to destination to avoid playback)
+    sourceNode.connect(workletNode);
 
     recStart = Date.now();
     $('recBtn').classList.add('recording'); $('recBtn').textContent = '■';
     $('recPanel').classList.add('rec-on');
     $('recTime').classList.add('rec');
     $('recHint').style.display = 'none';
+    
+    // Show analyzing state
+    $('resultEmpty').style.display = 'none';
+    $('resultAnalyzing').style.display = 'flex';
+    $('resultBody').style.display = 'none';
     recTimer = setInterval(() => {
       const s = Math.floor((Date.now() - recStart) / 1000);
       $('recTime').textContent = Math.floor(s/60) + ':' + String(s%60).padStart(2,'0');
@@ -125,10 +203,10 @@ $('recBtn').addEventListener('click', async () => {
 });
 
 function stopRec() {
-  if (scriptProcessor) {
-    scriptProcessor.disconnect();
+  if (workletNode) {
+    workletNode.disconnect();
     sourceNode.disconnect();
-    scriptProcessor = null;
+    workletNode = null;
     sourceNode = null;
   }
   if (audioContext) {
@@ -144,6 +222,14 @@ function stopRec() {
   $('recPanel').classList.remove('rec-on');
   $('recTime').classList.remove('rec');
   $('recHint').style.display = '';
+  // Reset analyzing state
+  $('resultAnalyzing').style.display = 'none';
+  $('resultEmpty').style.display = 'flex';
+  // Reset smoothing state
+  predHistory = [];
+  candidateLang = null;
+  candidateSince = 0;
+  lastRenderedLang = null;
   if (ws) {
     ws.close();
     ws = null;
@@ -185,13 +271,16 @@ function renderResult(d) {
 
   $('resultEmpty').style.display = 'none';
   body.classList.add('show');
+  body.style.display = '';  // clear inline display:none set by setFile()/rec order
   body.classList.toggle('res-unknown', isUnknown);
 
-  $('rName').textContent = isUnknown ? 'Unknown' : (LANGS[code] || code.toUpperCase());
-  $('rCode').textContent = isUnknown
+  const langName = isUnknown ? 'Unknown' : (LANGS[code] || code.toUpperCase());
+  const langCode = isUnknown
     ? 'below confidence threshold'
     : `[ ${code} ] · top of ${Object.keys(LANGS).length} languages`;
 
+  $('rName').textContent = langName;
+  $('rCode').textContent = langCode;
   $('rConf').textContent = conf.toFixed(2);
   const bar = $('rBar');
   bar.classList.toggle('low', conf < 0.6);

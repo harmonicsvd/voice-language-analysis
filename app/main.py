@@ -10,6 +10,7 @@ persist them. (Document how you guarantee this in your README.)
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import time
@@ -124,17 +125,46 @@ async def stream_audio(websocket: WebSocket):
     logger.info("WebSocket connection established")
 
     # Buffer for sliding window (4 seconds max)
-    buffer = np.zeros(5 * SAMPLE_RATE, dtype=np.float32)
+    buffer = np.zeros(6 * SAMPLE_RATE, dtype=np.float32)
     write_idx = 0
-    inference_seconds = 3.0
+    inference_seconds = 5.0
     inference_samples = int(inference_seconds * SAMPLE_RATE)
 
     try:
         while True:
-            chunk = await websocket.receive_bytes()
+            try:
+                message = await websocket.receive()
+            except Exception as e:
+                # Break on any receive error (including disconnect)
+                if "disconnect" in str(e).lower():
+                    logger.info("WebSocket disconnected during receive")
+                else:
+                    logger.error(f"WebSocket receive error: {e}")
+                break
+
+            # Handle "rendered" messages from frontend (log displayed languages distinctly)
+            if "text" in message and message["type"] == "text":
+                try:
+                    data = json.loads(message["text"])
+                    if data.get("type") == "rendered":
+                        if LOG_REQUESTS:
+                            logger.info(
+                                "*** UI DISPLAYED *** language=%s confidence=%.3f",
+                                data["language"],
+                                data["confidence"],
+                            )
+                except json.JSONDecodeError:
+                    pass
+                continue
+
+            # Handle audio chunks
+            chunk = message.get("bytes")
+            if chunk is None:
+                continue
+
             # Convert bytes to float32 array
             samples = np.frombuffer(chunk, dtype=np.float32)
-            
+
             # Add to circular buffer
             chunk_len = len(samples)
             if write_idx + chunk_len <= len(buffer):
@@ -164,33 +194,42 @@ async def stream_audio(websocket: WebSocket):
                             buffer[len(buffer) - (inference_samples - write_idx):],
                             buffer[:write_idx]
                         ])
-                    
+
                     wave = trim_silence(wave, SAMPLE_RATE)
                     quality = assess_quality(wave, SAMPLE_RATE)
 
                     if quality != "insufficient":
+                        import time
+                        infer_start = time.time()
                         attrs = await asyncio.to_thread(
                             predictor.predict,
                             normalize_level(wave, SAMPLE_RATE),
                             SAMPLE_RATE,
                         )
+                        inference_ms = (time.time() - infer_start) * 1000
                         lang = attrs["language"]
-                        await websocket.send_json({
-                            "language": {
-                                "prediction": lang.prediction,
-                                "confidence": lang.confidence,
-                            },
-                            "audio_quality": quality,
-                        })
-                        if LOG_REQUESTS:
-                            logger.info(
-                                "WebSocket: language=%s confidence=%.3f quality=%s",
-                                lang.prediction,
-                                lang.confidence,
-                                quality,
-                            )
+                        # Only send if websocket is still open
+                        if websocket.client_state.name == "CONNECTED":
+                            await websocket.send_json({
+                                "language": {
+                                    "prediction": lang.prediction,
+                                    "confidence": lang.confidence,
+                                },
+                                "audio_quality": quality,
+                                "inference_ms": round(inference_ms),
+                            })
+                            if LOG_REQUESTS:
+                                logger.info(
+                                    "WebSocket: language=%s confidence=%.3f quality=%s inference_ms=%.0f",
+                                    lang.prediction,
+                                    lang.confidence,
+                                    quality,
+                                    inference_ms,
+                                )
                 except Exception as e:
-                    logger.error(f"Inference error: {e}")
+                    # Silently ignore send errors after disconnect
+                    if "send" not in str(e).lower() and "disconnect" not in str(e).lower():
+                        logger.error(f"Inference error: {e}")
 
     except WebSocketDisconnect:
         logger.info("WebSocket disconnected")
