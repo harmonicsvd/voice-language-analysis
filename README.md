@@ -185,10 +185,15 @@ pip install -r requirements.txt
 
 # real model — first run downloads ~86 MB of weights
 PREDICTOR=voxlingua LOG_REQUESTS=true \
-  uvicorn app.main:app --port 8000
+  uvicorn app.main:app --port 8000 \
+    --ws-ping-interval 20 --ws-ping-timeout 60
 
 # open http://localhost:8000 — upload a file or stream from the mic
 ```
+
+The `--ws-ping-*` flags keep the `/stream` WebSocket alive through proxies
+and NAT idle timeouts — the server pings every 20 s and drops the socket
+after 60 s without a pong. (Docker uses the same flags via the image CMD.)
 
 **Environment variables:**
 
