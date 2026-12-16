@@ -227,9 +227,12 @@ function stopRec() {
   $('recPanel').classList.remove('rec-on');
   $('recTime').classList.remove('rec');
   $('recHint').style.display = '';
-  // Reset analyzing state
+  // Reset analyzing state — keep a rendered result visible; only fall back
+  // to the empty state if nothing was ever displayed (avoids stacking both).
   $('resultAnalyzing').style.display = 'none';
-  $('resultEmpty').style.display = 'flex';
+  const body = $('resultBody');
+  const hasResult = body.classList.contains('show') && body.style.display !== 'none';
+  if (!hasResult) $('resultEmpty').style.display = 'flex';
   // Reset smoothing state
   predHistory = [];
   candidateLang = null;
