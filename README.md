@@ -1,140 +1,207 @@
-# Caller Attribute Inference — Dialflo Engineering Assessment
+# Voice Language Analysis
 
-Thanks for taking the time. This is a **hands-on, AI-assisted build**.
+A real-time spoken-language identification service. It accepts caller audio
+over HTTP upload or a live microphone stream and returns the detected
+language with a confidence score, an audio-quality flag, and processing
+latency. Built with FastAPI + SpeechBrain (VoxLingua107).
 
----
+## What it does
 
-## Background
+### `POST /analyze` — single audio file
 
-To personalize a voice AI call, our agents need to infer **caller attributes from audio alone**, with no prior data about the contact. Your task is a backend service that takes caller audio and returns an estimated attribute, with a confidence score.
-
-## Your task
-
-**Pick ONE** of these to implement well:
-
-1. **Gender** — `male | female | unknown`
-2. **Age bracket** — `18-30 | 31-45 | 46-60 | 60+ | unknown`
-3. **Language / accent** — best-effort language or accent of the speaker
-
-Build a service around the attribute you chose:
-
-- **Task 1 — Audio ingestion.** Accept audio over HTTP (`multipart` upload is fine). Handle real-world conditions: noisy environments, compressed codecs.
-- **Task 2 — Inference.** Estimate your chosen attribute from the audio. Any approach: a pretrained model, acoustic feature extraction, or a hybrid pipeline. Reason about your choice.
-- **Task 3 — API.** Expose a clean `POST /analyze` returning the contract below, with a confidence score and an `audio_quality` flag. Low-latency enough for real-time calls.
-- **Task 4 — A simple UI.** A small page where someone can **record or upload audio and see the prediction + confidence**. Wire it front-to-back. Keep it minimal — function over polish.
-- **Task 5 — Reliability & ops.** Fail gracefully, add basic logging/timing, and containerize (`docker compose up` should work with only public model weights).
-
-### API contract
-
-`POST /analyze` — multipart audio upload. Return the attribute you implemented; leave the others as `"unknown"`.
+Upload an audio file (`wav`, `mp3`, `m4a`, `webm`, `ogg`, …). The server
+decodes it, preprocesses it, runs language identification, and returns:
 
 ```json
 {
-  "contact_id": "uuid",
-  "gender":      { "prediction": "male|female|unknown", "confidence": 0.87 },
-  "age_bracket": { "prediction": "18-30|31-45|46-60|60+|unknown", "confidence": 0.63 },
-  "language":    { "prediction": "en|hi|...|unknown", "confidence": 0.5 },
-  "processing_ms": 142,
-  "audio_quality": "good|degraded|insufficient"
+  "language": "hi",
+  "confidence": 0.97,
+  "gender": "unknown",
+  "age_bracket": "unknown",
+  "audio_quality": "good",
+  "processing_ms": 52.3
 }
 ```
 
-## Constraints & considerations
+- `language` — ISO code (`hi`, `en`, `ta`, …) or `unknown` when confidence
+  falls below the threshold or audio is unusable
+- `confidence` — predicted-class probability from the model's softmax,
+  0–1 (read as a percentage: 0.97 ≈ 97% sure)
+- `audio_quality` — `good` | `degraded` | `insufficient`
+- `processing_ms` — end-to-end time including decode + inference
+- `gender`, `age_bracket` — reserved contract fields, always `unknown`
+  (language is the implemented attribute)
 
-**Time:** up to **6 hours**\
-· **AI:** [Gemini CLI](https://github.com/google-gemini/gemini-cli) routed through a key we give you (see [SETUP.md](https://github.com/digicrowapp/voice-attribute-assessment/blob/main/SETUP.md)).\
-Use it however you'd actually work.
+### `WebSocket /stream` — live microphone audio
 
-- **Real-world audio** — calls have background, road, and environmental noise. Degrade gracefully and surface `audio_quality` rather than silently returning garbage.
-- **Latency** — aim for end-to-end inference under **500ms** on a 5-second chunk.
-- **Privacy** — treat audio as PII; don't persist it beyond the request. Note how you ensure that.
-- **Portability** — runs via `docker compose up` with no external deps beyond public model weights.
+The browser streams PCM audio (16 kHz mono, float32) continuously. The
+server accumulates audio, trims silence, and emits a prediction roughly
+every 50 ms of new audio, so the UI updates near-real-time while the caller
+is still speaking.
 
-## Bonus
+### Web UI
 
-- **Real-time streaming** — a WebSocket endpoint emitting progressive predictions as chunks arrive.
-- **A second attribute** — add one of the other two.
-- **Eval harness** — a script that runs your model against a public dataset (e.g. Mozilla Common Voice) and prints accuracy + confidence calibration.
+`app/static/` serves a minimal page: upload a file or record from the mic,
+and watch the predicted language update live with a confidence bar.
 
-## Submitting your work
+## How it works
 
-Reply to your invitation email with the repo link and we'll get back to you.
+```
+audio (upload or mic stream)
+  → decode to 16 kHz mono      ffmpeg — handles compressed codecs + containers
+  → trim silence               edge silence + internal gaps; keeps ≥1.5 s speech
+  → quality gate               voiced ratio + RMS → good / degraded / insufficient
+  → normalize level            DC removal + RMS scaling
+  → VoxLingua107 inference     ECAPA-TDNN, ~50 ms per clip on CPU
+  → response                   language + confidence + quality + timing
+```
 
-## What's here
+**Model:** SpeechBrain `lang-id-voxlingua107-ecapa` — a pretrained
+ECAPA-TDNN trained on VoxLingua107 covering **107 languages**. Public
+weights (~86 MB) download once from Hugging Face into `MODEL_CACHE_DIR`;
+no API keys required. Apache-2.0 license.
+
+**Language set:** the 107 VoxLingua107 labels, including legacy ISO codes
+the model emits (`iw` for Hebrew, `nn` for Nynorsk, `jw`, `in`, `ji`).
+
+## Tech stack
+
+| Layer | Technology |
+|---|---|
+| API framework | FastAPI + Uvicorn (ASGI), Pydantic request/response models |
+| Real-time transport | WebSocket (`/stream`) + `websockets` library |
+| Language model | SpeechBrain `lang-id-voxlingua107-ecapa` (ECAPA-TDNN) on PyTorch/torchaudio |
+| Audio decode | ffmpeg subprocess → raw PCM (handles wav/mp3/m4a/webm/ogg) |
+| DSP | NumPy + SciPy — silence trim (energy VAD), RMS/voiced-ratio quality gate, level normalization |
+| Audio I/O | SoundFile; browser mic via Web Audio API → PCM16 |
+| Frontend | Vanilla JS + HTML/CSS (`app/static/`) — no build step |
+| Testing | pytest + FastAPI TestClient (httpx) |
+| Packaging | Docker + Docker Compose (CPU-only torch wheels) |
+| Model weights | Hugging Face Hub — public download, no auth |
+
+## Keeping the live display stable
+
+Per-frame model output flickers — one frame says `hi`, the next `ur`, the
+next `unknown`. Showing raw predictions would make the UI look broken, so
+`app/static/app.js` smooths them client-side before rendering:
+
+- **5-second sliding window** — only recent predictions count toward the
+  decision; old evidence ages out
+- **Eligibility gates** — a language must have ≥10 samples in the window,
+  ≥0.70 average confidence, and majority status before it can even become
+  a switch candidate
+- **500 ms hold timer** — a challenger must *keep* winning for 500 ms
+  before the display changes; any different leader or gate violation resets
+  it
+- **Freeze on ineligible frames** — silence, pauses, or low-confidence
+  frames don't reset the timer — they pause it — so a caller hesitating
+  mid-sentence doesn't restart the countdown
+- **`unknown` handling** — frames below the confidence threshold vote for
+  `unknown`, which the same gates apply to
+
+The displayed "processing time" for streamed audio measures from first
+eligible evidence to a stable display — directly reflecting these
+parameters, so tuning them is observable in the UI.
+
+## Measured performance
+
+Evaluated end-to-end through the production pipeline (`eval_langid.py`)
+on **2,793 labeled clips across 71 languages** — Common Voice scripted
+speech plus Common Voice Spontaneous Speech (unscripted):
+
+| Metric | Value | Meaning |
+|---|---|---|
+| Accuracy | 80.4% | correct on all clips incl. abstentions |
+| Coverage | 91.7% | clips the model answered at all |
+| Accuracy when answered | 87.7% | correct among non-`unknown` outputs |
+| ECE | 0.050 | confidence calibration — 0 = perfectly honest |
+| Latency | ~50 ms avg | decode + inference per clip |
+
+**Confidence is trustworthy at the top end:** predictions above 0.9 are
+~95% accurate. The 0.5–0.9 mid-band overclaims somewhat — treat it as
+"leaning toward", not certainty.
+
+**Where it struggles (on this data):** accented/second-language speech,
+closely-related language pairs (Turkic, Slavic, Indic clusters), and a
+low-resource long tail (a few languages scored near zero). `eval/RESULTS.md`
+has the full per-language breakdown.
+
+## Privacy
+
+Audio is decoded and processed entirely in memory — never written to disk,
+persisted, or logged. Responses contain only the prediction fields above.
+No external API calls; model inference is local.
+
+## Project layout
 
 ```
 app/
-  main.py        FastAPI skeleton — POST /analyze returning the contract (stubbed)
-  inference.py   predict() — IMPLEMENT your chosen attribute here
-  audio.py       audio loading/decoding helpers (stubs)
-tests/
-  test_analyze.py  a stub test to extend
-samples/
-  README.md      how to grab a sample audio clip (we don't ship audio)
-Dockerfile, docker-compose.yml, requirements.txt
+  main.py              FastAPI app — /analyze + /stream endpoints
+  inference.py         Predictor interface; VoxLinguaPredictor (model),
+                       MockPredictor (dev/tests)
+  audio.py             decode → trim → quality gate → normalize
+  models.py            request/response contract
+  static/
+    index.html         UI page
+    app.js             upload/record logic + live-prediction smoothing
+    audio-processor.js mic capture → PCM → WebSocket
+    style.css
+scripts/
+  eval_langid.py       eval harness — scores model on labeled audio
+  fetch_cv.py          Common Voice 22 download helper
+  fetch_cv17.py        Common Voice 17 (parquet) download helper
+  build_eval_set.py    assembles the labeled eval set
+eval/
+  README.md            eval pipeline overview
+  DATASETS.md          data sources + licenses
+  RESULTS.md           measured results and findings
+  results/             per-clip eval output
+tests/                 pytest suite (40 tests)
+Dockerfile             container image
+docker-compose.yml     one-command run
+requirements.txt
 ```
 
 ## Running it
 
+**Easiest — Docker (nothing else needed):**
+
+```bash
+docker compose up
+```
+
+Builds the image, installs everything (including ffmpeg), sets
+`PREDICTOR=voxlingua`, and caches the ~86 MB model download in a named
+volume. Then open http://localhost:8000.
+
+**From source:**
+
+Prerequisites: Python 3.11+ and `ffmpeg` on PATH
+(`brew install ffmpeg` / `apt install ffmpeg` — audio decoding shells out
+to it).
+
 ```bash
 pip install -r requirements.txt
-uvicorn app.main:app --reload       # on :8000
-# then POST an audio file to /analyze, and build your UI against it
+
+# real model — first run downloads ~86 MB of weights
+PREDICTOR=voxlingua LOG_REQUESTS=true \
+  uvicorn app.main:app --port 8000
+
+# open http://localhost:8000 — upload a file or stream from the mic
 ```
 
-**Environment variables (optional):**
+**Environment variables:**
 
-- `PREDICTOR` — which predictor to use: `mock` (default) or `voxlingua` (real SpeechBrain model)
-- `LANGID_MIN_CONF` — confidence threshold for "unknown" (default: 0.5)
-- `LANGID_MAX_SECONDS` — inference window cap in seconds (default: 10.0)
-- `MODEL_CACHE_DIR` — where to cache downloaded SpeechBrain models (default: `~/.cache/dialflo`)
-- `LOG_REQUESTS` — enable request logging (set to `true`, `1`, or `yes`)
+| Variable | Default | Purpose |
+|---|---|---|
+| `PREDICTOR` | `mock` | `mock` for dev/tests, `voxlingua` for the real model |
+| `LANGID_MIN_CONF` | `0.5` | min predicted probability — below this → `unknown` |
+| `LANGID_MAX_SECONDS` | `10` | max audio duration analyzed per request |
+| `MODEL_CACHE_DIR` | `~/.cache/models` | where model weights are cached |
+| `LOG_REQUESTS` | `false` | log per-request timing |
 
-Example with real model and logging:
+## Tests
 
 ```bash
-PREDICTOR=voxlingua LANGID_MIN_CONF=0.5 LOG_REQUESTS=true uvicorn app.main:app --port 8000
+pytest tests/    # 40 tests — API contract, audio pipeline, predictor behavior
 ```
-
-## Suggested tools
-
-`pyannote.audio` · `SpeechBrain` · `openSMILE` · `librosa` · `Whisper` · `FastAPI` · `ffmpeg` · Mozilla Common Voice · VoxCeleb — but use anything you like.
-
-## A note
-
-**Use the provided key** (see `SETUP.md`) for your AI usage.
-
-Good luck, and have fun with it.
-
----
-
-## Implementation notes
-
-### Chosen attribute: Language identification
-
-Implemented using **SpeechBrain's VoxLingua107** model (`lang-id-voxlingua107-ecapa`), which supports 107 languages with an ECAPA-TDNN architecture trained on YouTube speech data.
-
-**Model rationale:**
-- 107-language coverage exceeds most open-source alternatives.
-- Proven architecture (ECAPA-TDNN) efficient for inference on CPU.
-- Apache-2.0 licensed, no commercial restrictions.
-- Public weights hosted on Hugging Face, no API keys required.
-
-**Privacy:**
-Audio is decoded and processed entirely in memory. No audio files are written to disk, persisted, or logged. The only data leaving the request is the structured prediction response (language code, confidence, quality flag).
-
-**Known limitations:**
-- The model struggles with foreign-accented English (tested with Indian-accented clips, confidence drops to 0.3–0.5, sometimes misclassifies).
-- Short clips (<3s) may yield unreliable predictions.
-- Confidence thresholds (`LANGID_MIN_CONF`) should be tuned with real caller data.
-
-**Performance:**
-- End-to-end latency: ~337ms on a 5-second clip (well under 500ms target).
-- 10-second inference window (configurable via `LANGID_MAX_SECONDS`).
-
-**Audio pipeline:**
-- ffmpeg decoding (WAV, MP3, MP4/M4A/MOV, WebM).
-- Conservative silence trimming (edges + internal gaps >2s, with 1.5s minimum speech guard).
-- DC removal + RMS normalization.
-- Quality gate: `good`, `degraded`, or `insufficient`.
-

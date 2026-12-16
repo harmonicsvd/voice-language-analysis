@@ -17,7 +17,7 @@ import numpy as np
 from app.models import Attribute
 
 MODEL_ID = "speechbrain/lang-id-voxlingua107-ecapa"
-DEFAULT_CACHE_DIR = os.path.expanduser("~/.cache/dialflo")
+DEFAULT_CACHE_DIR = os.path.expanduser("~/.cache/models")
 DEFAULT_MIN_CONF = 0.5
 DEFAULT_MAX_SECONDS = 10.0
 SAMPLE_RATE = 16000

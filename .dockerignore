@@ -1,0 +1,16 @@
+.git
+.gitignore
+.dockerignore
+.pytest_cache
+__pycache__
+**/__pycache__
+*.pyc
+
+# local eval/test data — not needed inside the image
+sps-corpus-*/
+eval/results/
+eval_data/
+
+# docs are useful context but not needed at runtime
+# (kept out to keep the image lean; remove this line to include them)
+docs/
