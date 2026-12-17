@@ -90,14 +90,14 @@ keep their pauses untouched — the model trained on natural speech with
 pauses, and aggressively joining fragments creates audio it handles worse.
 The goal isn't the shortest clip, it's the most natural one.
 
-**The quality gate decides honesty, not the model.** Before inference we
-score duration, RMS energy, clipping ratio, and voiced-frame ratio into
+**The quality gate decides honesty, not the model.** Before inference,
+the pipeline scores duration, RMS energy, clipping ratio, and voiced-frame ratio into
 `good` / `degraded` / `insufficient`. Below-threshold audio returns
 `unknown` rather than a guess. Then `normalize_level` RMS-normalizes every
 surviving clip toward ~−26 dBFS (telephone speech level) with capped gain —
 the model always sees consistent loudness whether the caller held the phone
 to their face or across the room. dBFS is decibels relative to digital
-full-scale: 0 dBFS = loudest possible sample, and our −26 dBFS target sits
+full-scale: 0 dBFS = loudest possible sample, and the −26 dBFS target sits
 in the healthy speech band. These thresholds are tunable constants in
 `app/audio.py`, chosen conservatively and documented there.
 
@@ -159,8 +159,8 @@ speech plus Common Voice Spontaneous Speech (unscripted):
 "leaning toward", not certainty.
 
 **Where it struggles:** the model card already warns about accented speech
-and low-resource languages — our eval confirms both and quantifies them
-(English 42%, Igbo/Kyrgyz/Scots ≈0%). What we measured *beyond* the card:
+and low-resource languages — my eval confirms both and quantifies them
+(English 42%, Igbo/Kyrgyz/Scots ≈0%). What I measured *beyond* the card:
 confusion clusters between related languages (Kyrgyz→Kazakh,
 Serbian→Croatian, Urdu→Hindi), a Hindi attractor effect on South Asian
 pairs, ~8% abstention, and mid-range confidence that overclaims. None of
