@@ -12,27 +12,27 @@ import numpy as np
 import os
 import tempfile
 
-TARGET_SR = 16000
-MAX_DECODE_SECONDS = 30.0
-FFMPEG_TIMEOUT_S = 15.0
+TARGET_SR = 16000        # model was trained at 16 kHz — everything resamples to this
+MAX_DECODE_SECONDS = 30.0  # cap decode length; callers only need a few seconds
+FFMPEG_TIMEOUT_SECONDS = 15.0  # a hung ffmpeg must not stall a request forever
 
 # Quality thresholds (tuned conservatively; revisit after real-audio evals)
-MIN_DURATION_S = 1.0
+MIN_DURATION_SECONDS = 1.0
 MIN_RMS = 1e-4               # ~ -80 dBFS: effectively silence
 CLIP_LEVEL = 0.99            # |sample| at/above this counts as clipped
 CLIP_RATIO_INSUFFICIENT = 0.20
 CLIP_RATIO_DEGRADED = 0.01
-FRAME_S = 0.025              # 25 ms analysis frames
-HOP_S = 0.010                # 10 ms hop
+FRAME_SECONDS = 0.025   # each analysis window is 25 ms of audio
+HOP_SECONDS = 0.010     # window slides forward 10 ms per step (75% overlap)
 SILENCE_FRAME_FLOOR = 1e-3   # ~ -60 dBFS absolute frame RMS floor
 MIN_VOICED_RATIO = 0.30      # below -> insufficient
 DEGRADED_VOICED_RATIO = 0.60  # below -> degraded
-GOOD_MIN_DURATION_S = 3.0    # shorter usable clips -> degraded
+GOOD_MIN_DURATION_SECONDS = 3.0    # shorter usable clips -> degraded
 
-# Silence trimming (energy-VAD; see docs/PHASE5_AUDIO_INGESTION.md)
-TRIM_PAD_S = 0.10          # keep this much audio around detected speech
-TRIM_MIN_GAP_S = 2.0       # only drop internal silence longer than this
-TRIM_MIN_SPEECH_S = 1.5    # below this much voiced audio, keep pauses (no joining)
+# Silence trimming via energy VAD — see trim_silence() for the rules
+TRIM_PAD_SECONDS = 0.10          # keep this much audio around detected speech
+TRIM_MIN_GAP_SECONDS = 2.0       # only drop internal silence longer than this
+TRIM_MIN_SPEECH_SECONDS = 1.5    # below this much voiced audio, keep pauses (no joining)
 TRIM_RELATIVE_FLOOR = 0.1  # frame is "voiced" if RMS > max(abs floor, this × global RMS)
 
 # Level normalization
@@ -68,7 +68,7 @@ def load_audio(raw: bytes, target_sr: int = TARGET_SR) -> tuple[np.ndarray, int]
             "-f", "f32le", "-acodec", "pcm_f32le",
             "-ac", "1", "-ar", str(target_sr), "pipe:1",
         ]
-        proc = subprocess.run(cmd, capture_output=True, timeout=FFMPEG_TIMEOUT_S)
+        proc = subprocess.run(cmd, capture_output=True, timeout=FFMPEG_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired as exc:
         raise AudioDecodeError("ffmpeg decode timed out") from exc
     except FileNotFoundError as exc:
@@ -89,8 +89,8 @@ def load_audio(raw: bytes, target_sr: int = TARGET_SR) -> tuple[np.ndarray, int]
 
 def _voiced_ratio(wave: np.ndarray, sr: int) -> float:
     """Fraction of 25 ms frames whose RMS exceeds the silence floor."""
-    frame = int(FRAME_S * sr)
-    hop = int(HOP_S * sr)
+    frame = int(FRAME_SECONDS * sr)
+    hop = int(HOP_SECONDS * sr)
 
     if wave.size < frame:
         return 1.0 if np.sqrt(np.mean(wave * wave)) > SILENCE_FRAME_FLOOR else 0.0
@@ -121,7 +121,7 @@ def assess_quality(wave: np.ndarray, sr: int) -> str:
     voiced_ratio = _voiced_ratio(wave, sr)
 
     if (
-        duration < MIN_DURATION_S
+        duration < MIN_DURATION_SECONDS
         or rms < MIN_RMS
         or voiced_ratio < MIN_VOICED_RATIO
         or clip_ratio >= CLIP_RATIO_INSUFFICIENT
@@ -131,7 +131,7 @@ def assess_quality(wave: np.ndarray, sr: int) -> str:
     if (
         clip_ratio >= CLIP_RATIO_DEGRADED
         or voiced_ratio < DEGRADED_VOICED_RATIO
-        or duration < GOOD_MIN_DURATION_S
+        or duration < GOOD_MIN_DURATION_SECONDS
     ):
         return "degraded"
 
@@ -139,9 +139,9 @@ def assess_quality(wave: np.ndarray, sr: int) -> str:
 
 
 def _frame_rms(wave: np.ndarray, sr: int) -> np.ndarray:
-    """RMS of each 25 ms frame (10 ms hop); reuses FRAME_S/HOP_S."""
-    frame = int(FRAME_S * sr)
-    hop = int(HOP_S * sr)
+    """RMS of each 25 ms frame (10 ms hop); reuses FRAME_SECONDS/HOP_SECONDS."""
+    frame = int(FRAME_SECONDS * sr)
+    hop = int(HOP_SECONDS * sr)
     n = 1 + (wave.size - frame) // hop
     idx = np.arange(frame)[None, :] + hop * np.arange(n)[:, None]
     return np.sqrt(np.mean(wave[idx] ** 2, axis=1))
@@ -150,19 +150,19 @@ def _frame_rms(wave: np.ndarray, sr: int) -> np.ndarray:
 def trim_silence(wave: np.ndarray, sr: int) -> np.ndarray:
     """Conservative silence trim: edges always, long internal gaps only.
 
-    - Leading/trailing silence is always removed (with TRIM_PAD_S padding).
-    - Internal silence is dropped ONLY when longer than TRIM_MIN_GAP_S
+    - Leading/trailing silence is always removed (with TRIM_PAD_SECONDS padding).
+    - Internal silence is dropped ONLY when longer than TRIM_MIN_GAP_SECONDS
       (natural phrase pauses are preserved — the model trained on speech
       that has pauses, and joining fragments can create unnatural audio).
-    - If total voiced audio is under TRIM_MIN_SPEECH_S, internal gaps are
+    - If total voiced audio is under TRIM_MIN_SPEECH_SECONDS, internal gaps are
       kept anyway — short clips keep their rhythm and words.
     - Returns input unchanged if nothing is voiced (quality gate flags it).
     """
     if wave is None or wave.size == 0:
         return wave
 
-    frame = int(FRAME_S * sr)
-    hop = int(HOP_S * sr)
+    frame = int(FRAME_SECONDS * sr)
+    hop = int(HOP_SECONDS * sr)
     if wave.size < frame:
         return wave
 
@@ -173,17 +173,17 @@ def trim_silence(wave: np.ndarray, sr: int) -> np.ndarray:
     if voiced.size == 0:
         return wave
 
-    pad = int(TRIM_PAD_S * sr)
+    pad = int(TRIM_PAD_SECONDS * sr)
     first, last = voiced[0], voiced[-1]
 
-    speech_s = voiced.size * HOP_S
-    min_gap_frames = int(TRIM_MIN_GAP_S / HOP_S)
+    speech_s = voiced.size * HOP_SECONDS
+    min_gap_frames = int(TRIM_MIN_GAP_SECONDS / HOP_SECONDS)
     splits = np.where(np.diff(voiced) > min_gap_frames)[0]
     groups = np.split(voiced, splits + 1) if splits.size else [voiced]
 
     # guard: too little speech -> edges-only, keep everything between
     # first and last voiced frame (pauses included)
-    if speech_s < TRIM_MIN_SPEECH_S or len(groups) == 1:
+    if speech_s < TRIM_MIN_SPEECH_SECONDS or len(groups) == 1:
         start = max(0, first * hop - pad)
         end = min(wave.size, last * hop + frame + pad)
         return wave[start:end]

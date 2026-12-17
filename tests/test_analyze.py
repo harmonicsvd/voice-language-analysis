@@ -1,8 +1,9 @@
 """Contract tests for POST /analyze.
 
-Self-contained: generates WAV bytes in-memory, no samples/sample.wav fixture
-required. Assumes PREDICTOR is unset/mock (the default) — the real model is
-integrated later and these tests will need revisiting then.
+Self-contained: generates WAV bytes in-memory, no audio fixtures needed.
+Runs against the mock predictor (PREDICTOR unset = default) — the canned
+outputs make the contract assertions deterministic. Real-model behavior is
+covered by the eval harness in scripts/, not unit tests.
 """
 from __future__ import annotations
 

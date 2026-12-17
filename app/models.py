@@ -10,6 +10,8 @@ from pydantic import BaseModel, Field
 
 
 class Attribute(BaseModel):
+    # "unknown" + 0.0 is the honest default — the contract asks us to
+    # implement ONE attribute, so unimplemented fields stay here.
     prediction: str = "unknown"
     confidence: float = 0.0
 

@@ -1,11 +1,10 @@
-"""POST /analyze — take caller audio, return estimated attributes.
+"""FastAPI app — the two ways audio reaches the model.
 
-The skeleton wires the request/response and timing; the real work is in audio.py
-(decode + quality) and inference.py (your model). It returns the full contract so
-the shape is stable even though only the attribute you implement will be populated.
+POST /analyze  — one-shot upload: decode -> quality gate -> predict -> JSON
+WebSocket /stream — live mic audio: PCM chunks in, predictions out as they arrive
 
-Privacy: the uploaded bytes live only for the duration of the request — do not
-persist them. (Document how you guarantee this in your README.)
+Both share the same pipeline (app/audio.py) and predictor (app/inference.py).
+Privacy: uploaded bytes live only for the request — nothing is persisted.
 """
 from __future__ import annotations
 
@@ -21,10 +20,6 @@ import numpy as np
 from fastapi import FastAPI, File, Form, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from app.inference import build_predictor, SAMPLE_RATE
-
-
-
 from app.audio import (
     AudioDecodeError,
     assess_quality,
@@ -32,7 +27,7 @@ from app.audio import (
     normalize_level,
     trim_silence,
 )
-from app.inference import build_predictor
+from app.inference import build_predictor, SAMPLE_RATE
 from app.models import AnalyzeResponse, Attribute
 
 # Logging: enable via LOG_REQUESTS=true environment variable
@@ -60,7 +55,7 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 async def index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
  
-MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB cap — matches the UI's stated limit
  
  
 @app.get("/healthz")
@@ -74,21 +69,27 @@ async def analyze(
     mock_language: str | None = Form(default=None),
 ) -> AnalyzeResponse:
     t0 = time.perf_counter()
-    raw = await audio.read(MAX_UPLOAD_BYTES + 1)
- 
+    raw = await audio.read(MAX_UPLOAD_BYTES + 1)  # +1 byte detects oversized uploads
+
+    # Contract defaults: every attribute starts as "unknown". Only the
+    # attribute we implement (language) ever gets populated below.
     attrs = {
         "gender": Attribute(),
         "age_bracket": Attribute(),
         "language": Attribute(),
     }
     quality = "insufficient"
- 
+
     if raw and len(raw) <= MAX_UPLOAD_BYTES:
         try:
+            # Same pipeline as streaming: decode -> trim -> quality gate.
+            # Inference only runs on audio the gate calls usable — bad
+            # audio returns "unknown" instead of a confident wrong guess.
             wave, sr = load_audio(raw)
             wave = trim_silence(wave, sr)
             quality = assess_quality(wave, sr)
             if quality != "insufficient":
+                # to_thread keeps the ~50ms model call off the event loop
                 attrs = await asyncio.to_thread(
                     predictor.predict,
                     normalize_level(wave, sr),
@@ -96,7 +97,7 @@ async def analyze(
                     scenario=mock_language,
                 )
         except AudioDecodeError:
-            quality = "insufficient"
+            quality = "insufficient"  # undecodable upload -> honest "insufficient"
  
     response = AnalyzeResponse(
         contact_id=str(uuid.uuid4()),
@@ -124,7 +125,8 @@ async def stream_audio(websocket: WebSocket):
     await websocket.accept()
     logger.info("WebSocket connection established")
 
-    # Buffer for sliding window (4 seconds max)
+    # 6 s ring buffer of recent PCM; we always infer on the last 5 s of it.
+    # Buffer > window so wrap-around never loses the inference slice.
     buffer = np.zeros(6 * SAMPLE_RATE, dtype=np.float32)
     write_idx = 0
     inference_seconds = 5.0

@@ -86,7 +86,11 @@ class VoxLinguaPredictor(Predictor):
         from speechbrain.inference import EncoderClassifier
 
         self._torch = torch
+        # Confidence floor: below this the model is guessing — return
+        # "unknown" instead of a wrong answer.
         self._min_conf = float(os.environ.get("LANGID_MIN_CONF", DEFAULT_MIN_CONF))
+        # Cap clip length: longer audio doesn't help language ID and only
+        # costs latency — the model needs a few seconds, not minutes.
         max_seconds = float(os.environ.get("LANGID_MAX_SECONDS", DEFAULT_MAX_SECONDS))
         self._max_samples = int(max_seconds * SAMPLE_RATE)
         cache_dir = os.environ.get("MODEL_CACHE_DIR", DEFAULT_CACHE_DIR)
@@ -111,16 +115,20 @@ class VoxLinguaPredictor(Predictor):
             return attrs
 
         torch = self._torch
-        clip = wave[: self._max_samples]
+        clip = wave[: self._max_samples]  # trim to LANGID_MAX_SECONDS
         wavs = torch.from_numpy(clip).unsqueeze(0).to(self._device)
-        wav_lens = torch.ones(1, device=self._device)
+        wav_lens = torch.ones(1, device=self._device)  # all samples are real audio
 
         with torch.no_grad():
             _, score, _, text_lab = self._classifier.classify_batch(wavs, wav_lens)
 
+        # score is a log-probability; exp() gives the predicted-class
+        # probability (0-1) — this is the "confidence" we return.
         prob = float(torch.exp(score[0]).item())
         code, _name = parse_language_label(text_lab[0] if text_lab else "")
 
+        # Abstain rather than guess: low confidence or unparseable label
+        # leaves language as the default "unknown" Attribute.
         if prob < self._min_conf or not code:
             return attrs
         attrs["language"] = Attribute(prediction=code, confidence=round(prob, 4))
