@@ -41,6 +41,12 @@ Per-clip output: `eval/results/eval_results.json`.
 
 ## Where the model struggled on this eval
 
+The model card already warns about two of these (foreign accents,
+low-resource languages) — items 1 and 2 confirm and quantify them. Items
+3–6 are what this eval surfaced that the documentation does not mention:
+which specific language pairs get confused, the Hindi attractor, the
+abstention rate, and where confidence stops being trustworthy.
+
 **1. Accented speech scored badly.** English reached only 42% — the worst
 of any major language. The audio was fine; the model's top guesses were
 unrelated languages (Pushto, Sindhi, Malay) at low confidence, so it

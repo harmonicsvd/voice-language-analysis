@@ -61,6 +61,13 @@ ECAPA-TDNN trained on VoxLingua107 covering **107 languages**. Public
 weights (~86 MB) download once from Hugging Face into `MODEL_CACHE_DIR`;
 no API keys required. Apache-2.0 license.
 
+ECAPA-TDNN is a small neural network built for exactly this job: it listens
+to the waveform and learns which acoustic patterns belong to which
+language — no hand-crafted features needed. Its "attentive pooling" layer
+weights clear speech frames higher than silence or noise, which is part of
+why it survives real call audio. At ~20M parameters it runs in ~50 ms on a
+CPU — fast enough for live streaming without a GPU.
+
 **Language set:** the 107 VoxLingua107 labels, including legacy ISO codes
 the model emits (`iw` for Hebrew, `nn` for Nynorsk, `jw`, `in`, `ji`).
 
@@ -151,16 +158,37 @@ speech plus Common Voice Spontaneous Speech (unscripted):
 ~95% accurate. The 0.5–0.9 mid-band overclaims somewhat — treat it as
 "leaning toward", not certainty.
 
-**Where it struggles (on this data):** accented/second-language speech,
-closely-related language pairs (Turkic, Slavic, Indic clusters), and a
-low-resource long tail (a few languages scored near zero). `eval/RESULTS.md`
-has the full per-language breakdown.
+**Where it struggles:** the model card already warns about accented speech
+and low-resource languages — our eval confirms both and quantifies them
+(English 42%, Igbo/Kyrgyz/Scots ≈0%). What we measured *beyond* the card:
+confusion clusters between related languages (Kyrgyz→Kazakh,
+Serbian→Croatian, Urdu→Hindi), a Hindi attractor effect on South Asian
+pairs, ~8% abstention, and mid-range confidence that overclaims. None of
+that is in the model documentation — it's what this eval surfaced.
+`eval/RESULTS.md` has the full breakdown.
 
 ## Privacy
 
-Audio is decoded and processed entirely in memory — never written to disk,
-persisted, or logged. Responses contain only the prediction fields above.
-No external API calls; model inference is local.
+Caller audio is treated as PII and handled so that nothing persists:
+
+- **Request-scoped memory only.** Uploaded bytes exist for the duration of
+  the `/analyze` call and are discarded when it returns. There is no
+  uploads directory, database, or queue — nothing to leak later.
+- **The one temp file is deleted immediately.** ffmpeg can't decode
+  MP4/M4A from a pipe (the index lives at the end of the file), so
+  `load_audio` writes the upload to a temp file, decodes it, and removes
+  it in a `finally` block — deleted even if decoding fails.
+- **Streaming audio never touches disk at all.** WebSocket PCM chunks live
+  in a 6-second in-memory ring buffer that is overwritten continuously.
+- **Logs carry metadata, not audio.** `LOG_REQUESTS` records language,
+  confidence, quality, and timing per request — never the audio itself or
+  transcript content. `contact_id` is a random UUID, not a caller identity.
+- **No external calls.** Inference is fully local against public model
+  weights; audio never leaves the process.
+
+Responses contain only the prediction fields above — the caller's voice
+cannot be reconstructed from anything this service stores (which is
+nothing).
 
 ## Project layout
 
