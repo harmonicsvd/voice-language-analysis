@@ -68,6 +68,12 @@ weights clear speech frames higher than silence or noise, which is part of
 why it survives real call audio. At ~20M parameters it runs in ~50 ms on a
 CPU — fast enough for live streaming without a GPU.
 
+Architecturally it's an encoder + classifier: the ECAPA-TDNN encodes the
+clip into a fixed-size embedding (a "voice fingerprint"), and a small
+fully-connected head maps that embedding to 107 language scores via
+softmax. One forward pass, no decoding — that's where the speed comes
+from.
+
 **Language set:** the 107 VoxLingua107 labels, including legacy ISO codes
 the model emits (`iw` for Hebrew, `nn` for Nynorsk, `jw`, `in`, `ji`).
 
@@ -139,6 +145,13 @@ next `unknown`. Showing raw predictions would make the UI look broken, so
 The displayed "processing time" for streamed audio measures from first
 eligible evidence to a stable display — directly reflecting these
 parameters, so tuning them is observable in the UI.
+
+The practical benefit: a caller switching languages mid-call is handled
+naturally. For example, if someone starts in Hindi and then switches to
+English, the Hindi predictions age out of the 5-second window while
+English frames accumulate, and the display only flips after English is
+the sustained majority for 500 ms. One borrowed English word inside a
+Hindi sentence does not trigger a false switch.
 
 ## Measured performance
 
