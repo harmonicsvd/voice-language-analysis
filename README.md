@@ -167,6 +167,19 @@ speech plus Common Voice Spontaneous Speech (unscripted):
 | ECE | 0.050 | confidence calibration — 0 = perfectly honest |
 | Latency | ~50 ms avg | decode + inference per clip |
 
+**How latency is measured differs per endpoint:**
+
+- `/analyze` → `processing_ms` is end-to-end server time: upload read +
+  ffmpeg decode + silence trim + quality gate + normalize + inference,
+  measured with `perf_counter` around the whole handler. First call after
+  startup is slower (torch warmup); warm calls land ~150–500 ms depending
+  on clip length and codec.
+- `/stream` → the server reports `inference_ms` (model call only, ~50 ms)
+  per prediction frame. The "processing time" shown in the UI is measured
+  client-side: from the first eligible prediction of a language to when it
+  stably displays — so it includes window accumulation and the 500 ms hold
+  by design, reflecting real time-to-answer rather than raw inference.
+
 **Confidence is trustworthy at the top end:** predictions above 0.9 are
 ~95% accurate. The 0.5–0.9 mid-band overclaims somewhat — treat it as
 "leaning toward", not certainty.
