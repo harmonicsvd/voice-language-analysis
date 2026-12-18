@@ -32,7 +32,12 @@ MOCK_DEFAULT = "en"
 
 
 class Predictor:
-    """Base interface. Default returns all-unknown (safe stub behavior)."""
+    """Base interface every predictor must satisfy.
+
+    predict(wave, sr, scenario) -> {"gender", "age_bracket", "language"}
+    The default returns all-"unknown" — the safe fallback if no model is
+    configured. `scenario` is only used by MockPredictor for canned outputs.
+    """
 
     def predict(
         self, wave: np.ndarray, sr: int, scenario: str | None = None
@@ -54,6 +59,12 @@ class MockPredictor(Predictor):
     def predict(
         self, wave: np.ndarray, sr: int, scenario: str | None = None
     ) -> dict[str, Attribute]:
+        """Return a canned prediction — deterministic, no model involved.
+
+        Used for dev and contract tests so the API can be exercised without
+        downloading 86 MB of weights. `scenario` picks the canned output;
+        anything unrecognized falls back to MOCK_DEFAULT ("en" @ 0.92).
+        """
         key = scenario if scenario in MOCK_SCENARIOS else MOCK_DEFAULT
         prediction, confidence = MOCK_SCENARIOS[key]
         return {
@@ -106,6 +117,14 @@ class VoxLinguaPredictor(Predictor):
     def predict(
         self, wave: np.ndarray, sr: int, scenario: str | None = None
     ) -> dict[str, Attribute]:
+        """Run the real model on one clip.
+
+        Input must already be preprocessed: 16 kHz mono float32, trimmed,
+        quality-passed, level-normalized (the caller's job — see audio.py).
+        Returns language + confidence; abstains to "unknown" below
+        LANGID_MIN_CONF. gender/age_bracket always stay "unknown" — this
+        model only does language ID.
+        """
         attrs = {
             "gender": Attribute(),
             "age_bracket": Attribute(),

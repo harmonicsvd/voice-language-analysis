@@ -1,8 +1,12 @@
-"""Audio loading / decoding helpers.
+"""Audio preprocessing pipeline — turns any uploaded audio into model-ready PCM.
 
-Decodes any uploaded audio (WAV, MP3, WebM/Opus, etc.) to a mono float32
-waveform at 16 kHz via ffmpeg, then assesses whether the signal is usable
-enough to trust a prediction.
+Three stages, in order:
+  1. load_audio()      — decode any format (mp3/m4a/webm/wav...) to 16 kHz mono
+  2. trim_silence()    — drop silence so the model hears speech, not padding
+  3. assess_quality()  — decide if the clip is clean enough to trust
+  4. normalize_level() — scale loudness to a consistent target before inference
+
+Everything here is NumPy + one ffmpeg subprocess — no ML, just signal math.
 """
 from __future__ import annotations
 
@@ -45,13 +49,21 @@ class AudioDecodeError(Exception):
 
 
 def load_audio(raw: bytes, target_sr: int = TARGET_SR) -> tuple[np.ndarray, int]:
-    """Decode raw bytes to a mono float32 waveform at `target_sr`.
+    """Turn raw uploaded bytes into a clean waveform the model can use.
 
-    Uses ffmpeg to decode arbitrary container/codec input to raw f32le PCM.
-    Input is written to a temp file first because seek-dependent containers
-    (MP4/M4A/MOV — index at end of file) cannot be demuxed from a pipe.
-    Raises AudioDecodeError on empty input, ffmpeg failure, timeout, or
-    non-finite output. Caps decoded duration at MAX_DECODE_SECONDS.
+    Input:  the raw file bytes (mp3, m4a, webm, wav — whatever the browser sent)
+    Output: (wave, sr) — a 1-D float32 numpy array of samples in [-1, 1],
+            mono, at 16 kHz. `sr` is always TARGET_SR.
+
+    How: shells out to ffmpeg, which knows every codec/container, and asks
+    it for raw PCM on stdout. The upload is written to a temp file first
+    because MP4/M4A files keep their index at the END of the file — ffmpeg
+    can't read those from a pipe. The temp file is deleted in `finally`,
+    so it never survives the request (privacy).
+
+    Raises AudioDecodeError on: empty input, ffmpeg missing/failed/timeout,
+    or output that isn't finite numbers. Decode is capped at
+    MAX_DECODE_SECONDS so a huge file can't stall the request.
     """
     if not raw:
         raise AudioDecodeError("empty upload")
@@ -88,7 +100,19 @@ def load_audio(raw: bytes, target_sr: int = TARGET_SR) -> tuple[np.ndarray, int]
 
 
 def _voiced_ratio(wave: np.ndarray, sr: int) -> float:
-    """Fraction of 25 ms frames whose RMS exceeds the silence floor."""
+    """Fraction of the clip that contains actual sound, 0.0–1.0.
+
+    Splits the waveform into overlapping 25 ms frames (10 ms hop), measures
+    each frame's loudness (RMS), and counts how many frames are louder than
+    SILENCE_FRAME_FLOOR (~-60 dBFS — above room tone / mic noise). The
+    result is "how much of this clip is voiced audio vs silence".
+
+    Used by assess_quality(): mostly-silent clips (<30% voiced) are
+    'insufficient', 30–60% are 'degraded', >60% can be 'good'. A pure
+    tone/noise burst can also score high here — this is an energy check,
+    not a speech detector; the model's confidence threshold is the second
+    line of defense.
+    """
     frame = int(FRAME_SECONDS * sr)
     hop = int(HOP_SECONDS * sr)
 
@@ -105,12 +129,18 @@ def _voiced_ratio(wave: np.ndarray, sr: int) -> float:
 
 
 def assess_quality(wave: np.ndarray, sr: int) -> str:
-    """Return 'good' | 'degraded' | 'insufficient'.
+    """Grade the clip: 'good' | 'degraded' | 'insufficient'.
 
-    Based on duration, RMS energy, clipping ratio, and voiced-frame ratio.
-    This is an energy/signal gate, not a speech detector — non-speech signals
-    with healthy energy can pass as 'good'; the model's confidence threshold
-    is the second line of defense.
+    Checks four cheap signal properties — no ML involved:
+      - duration      too short to identify a language -> insufficient
+      - RMS energy    near-silence -> insufficient
+      - voiced ratio  mostly silence -> insufficient; patchy -> degraded
+      - clipping      samples pinned at ±1.0 (distortion) -> degraded/insufficient
+
+    'insufficient' means "don't even run the model — the answer would be a
+    guess". 'degraded' means "usable but marginal". This is an energy gate,
+    NOT a speech detector: loud music or noise can pass as 'good' — the
+    model's own confidence threshold is the second line of defense.
     """
     if wave is None or wave.size == 0:
         return "insufficient"
@@ -139,7 +169,11 @@ def assess_quality(wave: np.ndarray, sr: int) -> str:
 
 
 def _frame_rms(wave: np.ndarray, sr: int) -> np.ndarray:
-    """RMS of each 25 ms frame (10 ms hop); reuses FRAME_SECONDS/HOP_SECONDS."""
+    """Loudness of every 25 ms frame — one RMS value per frame.
+
+    Returns an array of length n_frames. Used by trim_silence() to find
+    where speech starts/ends. Same frame/hop math as _voiced_ratio().
+    """
     frame = int(FRAME_SECONDS * sr)
     hop = int(HOP_SECONDS * sr)
     n = 1 + (wave.size - frame) // hop
@@ -148,15 +182,20 @@ def _frame_rms(wave: np.ndarray, sr: int) -> np.ndarray:
 
 
 def trim_silence(wave: np.ndarray, sr: int) -> np.ndarray:
-    """Conservative silence trim: edges always, long internal gaps only.
+    """Remove silence so the model gets speech, not dead air.
 
-    - Leading/trailing silence is always removed (with TRIM_PAD_SECONDS padding).
-    - Internal silence is dropped ONLY when longer than TRIM_MIN_GAP_SECONDS
-      (natural phrase pauses are preserved — the model trained on speech
-      that has pauses, and joining fragments can create unnatural audio).
-    - If total voiced audio is under TRIM_MIN_SPEECH_SECONDS, internal gaps are
-      kept anyway — short clips keep their rhythm and words.
-    - Returns input unchanged if nothing is voiced (quality gate flags it).
+    Rules (deliberately conservative — natural pauses are part of speech):
+      - Leading/trailing silence: ALWAYS removed, keeping TRIM_PAD_SECONDS
+        of breathing room so we don't clip word onsets.
+      - Internal gaps: removed ONLY if longer than TRIM_MIN_GAP_SECONDS
+        (2 s). A 1 s pause between phrases stays — cutting it would make
+        the audio unnatural and can hurt the model.
+      - Short clips (< TRIM_MIN_SPEECH_SECONDS of speech): internal pauses
+        are kept entirely — joining fragments of a short clip creates
+        choppy audio worse than the silence.
+      - All-silent input: returned unchanged; assess_quality() flags it.
+
+    Returns a new (shorter) array, or the input itself when nothing trims.
     """
     if wave is None or wave.size == 0:
         return wave
@@ -198,11 +237,18 @@ def trim_silence(wave: np.ndarray, sr: int) -> np.ndarray:
 
 
 def normalize_level(wave: np.ndarray, sr: int) -> np.ndarray:
-    """Remove DC offset, then RMS-normalize toward NORMALIZE_TARGET_RMS.
+    """Make every clip the same loudness before the model sees it.
 
-    Gain is capped (MAX_NORMALIZE_GAIN and peak ≤ 0.95) so quiet or
-    near-clipped signals aren't pushed into distortion. Runs AFTER the
-    quality gate — it must not influence quality metrics.
+    Step 1: subtract the DC offset (constant non-zero baseline some mics add).
+    Step 2: scale so RMS hits NORMALIZE_TARGET_RMS (~-26 dBFS, normal
+    telephone speech level). Quiet clips get boosted, loud clips attenuated.
+
+    Safety caps: gain never exceeds MAX_NORMALIZE_GAIN (20x) and peaks stay
+    under 0.95 — boosting a near-silent clip 700x would just amplify noise,
+    and over-amplifying loud audio causes clipping distortion.
+
+    Runs AFTER assess_quality() on purpose — loudness fixes must not change
+    the quality verdict (a boosted silence clip is still silence).
     """
     if wave is None or wave.size == 0:
         return wave
