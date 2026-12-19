@@ -95,8 +95,10 @@ $('recBtn').addEventListener('click', async () => {
   try {
     recStream = await navigator.mediaDevices.getUserMedia({ audio: true });
     
-    // Connect WebSocket for streaming
-    ws = new WebSocket('ws://' + window.location.host + '/stream');
+    // Connect WebSocket for streaming — wss:// when the page is served
+    // over HTTPS (e.g. Railway), ws:// only for local http://localhost.
+    const wsScheme = window.location.protocol === 'https:' ? 'wss' : 'ws';
+    ws = new WebSocket(wsScheme + '://' + window.location.host + '/stream');
     ws.onopen = () => {
       console.log('WebSocket connected');
     };
