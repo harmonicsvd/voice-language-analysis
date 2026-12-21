@@ -201,14 +201,13 @@ async def stream_audio(websocket: WebSocket):
                     quality = assess_quality(wave, SAMPLE_RATE)
 
                     if quality != "insufficient":
-                        import time
-                        infer_start = time.time()
+                        infer_start = time.perf_counter()
                         attrs = await asyncio.to_thread(
                             predictor.predict,
                             normalize_level(wave, SAMPLE_RATE),
                             SAMPLE_RATE,
                         )
-                        inference_ms = (time.time() - infer_start) * 1000
+                        inference_ms = (time.perf_counter() - infer_start) * 1000
                         lang = attrs["language"]
                         # Only send if websocket is still open
                         if websocket.client_state.name == "CONNECTED":
