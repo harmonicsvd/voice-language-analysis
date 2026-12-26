@@ -103,6 +103,7 @@ class VoxLinguaPredictor(Predictor):
         # Cap clip length: longer audio doesn't help language ID and only
         # costs latency — the model needs a few seconds, not minutes.
         max_seconds = float(os.environ.get("LANGID_MAX_SECONDS", DEFAULT_MAX_SECONDS))
+        # print("max_seconds:", max_seconds)  # debug: verify LANGID_MAX_SECONDS override
         self._max_samples = int(max_seconds * SAMPLE_RATE)
         cache_dir = os.environ.get("MODEL_CACHE_DIR", DEFAULT_CACHE_DIR)
         self._device = "cuda" if torch.cuda.is_available() else "cpu"

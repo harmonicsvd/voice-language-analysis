@@ -100,7 +100,7 @@ $('recBtn').addEventListener('click', async () => {
     const wsScheme = window.location.protocol === 'https:' ? 'wss' : 'ws';
     ws = new WebSocket(wsScheme + '://' + window.location.host + '/stream');
     ws.onopen = () => {
-      console.log('WebSocket connected');
+      // console.log('WebSocket connected');  // keep browser console clean for users
     };
     ws.onmessage = (e) => {
       const pred = JSON.parse(e.data);
@@ -156,18 +156,17 @@ $('recBtn').addEventListener('click', async () => {
         audio_quality: pred.audio_quality,
         processing_ms: latencyMs,
       });
-      // Log to console only when language is displayed on UI
-      console.log('UI displayed:', bestLang, avgConf.toFixed(3));
+      // console.log('UI displayed:', bestLang, avgConf.toFixed(3));  // browser console stays clean for users
       // Notify backend that this language was rendered
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: 'rendered', language: bestLang, confidence: avgConf }));
       }
     };
     ws.onerror = (e) => {
-      console.error('WebSocket error:', e);
+      // console.error('WebSocket error:', e);  // browser console stays clean for users
     };
     ws.onclose = (e) => {
-      console.log('WebSocket closed, code:', e.code, 'reason:', e.reason);
+      // console.log('WebSocket closed, code:', e.code, 'reason:', e.reason);
       // Unexpected drop mid-recording: surface it instead of freezing on "Analyzing…"
       if (recStream) {
         showError('Live connection lost — please try again.');
