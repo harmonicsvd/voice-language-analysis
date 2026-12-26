@@ -47,6 +47,11 @@ else:
 app = FastAPI(title="Caller Attribute Inference")
 predictor = build_predictor()
 
+# Warmup: run one inference on silence at startup so torch kernels and
+# memory pools are initialized before the first real request arrives.
+# Without this the first Analyze/stream call pays a ~1-3 s cold-start cost.
+predictor.predict(np.zeros(SAMPLE_RATE, dtype=np.float32), SAMPLE_RATE)
+
 STATIC_DIR = Path(__file__).parent / "static"
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 

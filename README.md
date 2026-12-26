@@ -171,9 +171,11 @@ speech plus Common Voice Spontaneous Speech (unscripted):
 
 - `/analyze` → `processing_ms` is end-to-end server time: upload read +
   ffmpeg decode + silence trim + quality gate + normalize + inference,
-  measured with `perf_counter` around the whole handler. First call after
-  startup is slower (torch warmup); warm calls land ~150–500 ms depending
-  on clip length and codec.
+  measured with `perf_counter` around the whole handler. Warm calls land
+  ~150–500 ms depending on clip length and codec. The server runs a
+  one-shot warmup inference on silence during startup so the first real
+  request doesn't pay torch's ~1–3 s kernel/memory-pool initialization
+  cost — that cost is absorbed at boot instead.
 - `/stream` → the server reports `inference_ms` (model call only, ~50 ms)
   per prediction frame. The "processing time" shown in the UI is measured
   client-side: from the first eligible prediction of a language to when it
